@@ -46,6 +46,9 @@ struct State {
     syncing: bool,
     /// The semantic focus that browser focus last matched, if any.
     synced_focus: Option<u128>,
+    /// A user event may have changed a control's DOM state, such as an input value the app then
+    /// rejected, so the next update must resync even if the tree is unchanged.
+    edited: bool,
     animation_frame_id: Option<i32>,
     animation_frame: Option<Closure<dyn FnMut()>>,
     resize_observer: Option<ResizeObserver>,
@@ -126,6 +129,7 @@ impl Adapter {
             deactivation_handler: Box::new(deactivation_handler),
             syncing: false,
             synced_focus: None,
+            edited: false,
             animation_frame_id: None,
             animation_frame: None,
             resize_observer: None,
@@ -151,24 +155,28 @@ impl Adapter {
         let update = updater();
         let changed = {
             let mut state = self.state.borrow_mut();
-            if let Some(tree) = &mut state.tree {
+            let changed = if let Some(tree) = &mut state.tree {
                 let mut changed = Changed(false);
                 tree.update_and_process_changes(update, &mut changed);
                 changed.0
             } else {
                 state.tree = Some(Tree::new(update, true));
                 true
-            }
+            };
+            core::mem::take(&mut state.edited) | changed
         };
+        // An unchanged tree leaves the mirrored DOM valid; walking it would
+        // reapply every node's semantics on each update.
+        if !changed {
+            return;
+        }
 
         if let Err(error) = sync_dom(&self.state) {
             web_sys::console::error_1(&error);
             return;
         }
-        if changed {
-            schedule_geometry(&self.state);
-            sync_focus(&self.state);
-        }
+        schedule_geometry(&self.state);
+        sync_focus(&self.state);
     }
 }
 
@@ -575,6 +583,10 @@ fn handle_event(state: &Rc<RefCell<State>>, event: Event) {
     let Some((id, dom_role)) = event_node(state, &event) else {
         return;
     };
+    {
+        let mut state = state.borrow_mut();
+        state.edited |= !state.syncing;
+    }
     let event_type = event.type_();
     match event_type.as_str() {
         "focusin" | "focusout" if !state.borrow().syncing => {
