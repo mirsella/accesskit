@@ -44,6 +44,8 @@ struct State {
     action_handler: Box<dyn ActionHandler>,
     deactivation_handler: Box<dyn DeactivationHandler>,
     syncing: bool,
+    /// The semantic focus that browser focus last matched, if any.
+    synced_focus: Option<u128>,
     animation_frame_id: Option<i32>,
     animation_frame: Option<Closure<dyn FnMut()>>,
     resize_observer: Option<ResizeObserver>,
@@ -123,6 +125,7 @@ impl Adapter {
             action_handler: Box::new(action_handler),
             deactivation_handler: Box::new(deactivation_handler),
             syncing: false,
+            synced_focus: None,
             animation_frame_id: None,
             animation_frame: None,
             resize_observer: None,
@@ -1153,7 +1156,7 @@ fn toggled_value(value: Toggled) -> &'static str {
 }
 
 fn sync_focus(state: &Rc<RefCell<State>>) {
-    let element = {
+    let focus = {
         let state_ref = state.borrow();
         state_ref
             .tree
@@ -1161,34 +1164,46 @@ fn sync_focus(state: &Rc<RefCell<State>>) {
             .and_then(|tree| tree.state().focus())
             .filter(|node| !node.is_root())
             .filter(|node| node.is_focusable(&common_filter_with_root_exception))
-            .and_then(|node| state_ref.elements.get(&u128::from(node.id())))
-            .map(|node| node.element.clone())
+            .and_then(|node| {
+                let id = u128::from(node.id());
+                state_ref
+                    .elements
+                    .get(&id)
+                    .map(|node| (id, node.element.clone()))
+            })
     };
-    let Some(element) = element else {
+    let Some((id, element)) = focus else {
+        state.borrow_mut().synced_focus = None;
         blur_semantic_focus(state);
         return;
     };
 
-    {
+    let move_focus = {
         let state_ref = state.borrow();
-        if let Some(active) = state_ref.document.active_element() {
+        state_ref.document.active_element().is_none_or(|active| {
             if active.is_same_node(Some(&element)) {
-                return;
+                return false;
             }
-            if !state_ref.root.contains(Some(&active))
-                && !active.is_same_node(Some(&state_ref.canvas))
-                && active.tag_name() != "BODY"
+            // The user moved browser focus to the canvas, which routes keys to
+            // the application, or to another node, whose focus event the
+            // application has not seen yet. Follow only new application focus,
+            // so a stale update cannot undo the user's move.
+            if active.is_same_node(Some(&state_ref.canvas))
+                || state_ref.root.contains(Some(&active))
             {
-                return;
+                return state_ref.synced_focus != Some(id);
             }
-        }
+            active.tag_name() == "BODY"
+        })
+    };
+    if move_focus {
+        state.borrow_mut().syncing = true;
+        let options = FocusOptions::new();
+        options.set_prevent_scroll(true);
+        let _ = element.focus_with_options(&options);
+        state.borrow_mut().syncing = false;
     }
-
-    state.borrow_mut().syncing = true;
-    let options = FocusOptions::new();
-    options.set_prevent_scroll(true);
-    let _ = element.focus_with_options(&options);
-    state.borrow_mut().syncing = false;
+    state.borrow_mut().synced_focus = Some(id);
 }
 
 fn blur_semantic_focus(state: &Rc<RefCell<State>>) {
@@ -1406,6 +1421,75 @@ mod browser_tests {
             assert_eq!(requests.last().unwrap().action, Action::Click);
             assert_eq!(requests.last().unwrap().target_node, LocalNodeId(target));
         }
+        drop(adapter);
+        canvas.remove();
+    }
+
+    #[wasm_bindgen_test]
+    fn user_focus_moves_survive_until_the_application_moves_focus() {
+        let document = web_sys::window().unwrap().document().unwrap();
+        let canvas = document
+            .create_element("canvas")
+            .unwrap()
+            .dyn_into::<HtmlCanvasElement>()
+            .unwrap();
+        canvas.set_tab_index(0);
+        document.body().unwrap().append_child(&canvas).unwrap();
+        let mut adapter = Adapter::new(
+            canvas.clone(),
+            InitialTree,
+            Actions(Rc::new(RefCell::new(Vec::new()))),
+            Deactivation,
+        )
+        .unwrap();
+        let focus = |adapter: &mut Adapter, focus: NodeId, label: &str| {
+            let mut button = Node::new(Role::Button);
+            button.set_label(label);
+            button.set_bounds(Rect::new(10.0, 20.0, 60.0, 50.0));
+            button.add_action(Action::Focus);
+            adapter.update_if_active(|| TreeUpdate {
+                nodes: vec![(NodeId(1), button)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus,
+            });
+        };
+        let active = || document.active_element().unwrap();
+        focus(&mut adapter, NodeId(1), "Start");
+        let button = adapter
+            .state
+            .borrow()
+            .root
+            .query_selector("button")
+            .unwrap()
+            .unwrap();
+        assert!(active().is_same_node(Some(&button)));
+
+        canvas.focus().unwrap();
+        focus(&mut adapter, NodeId(1), "Changed");
+        assert!(
+            active().is_same_node(Some(&canvas)),
+            "an unrelated tree update must not pull focus off the canvas"
+        );
+
+        focus(&mut adapter, NodeId(0), "Changed");
+        focus(&mut adapter, NodeId(1), "Changed");
+        assert!(
+            active().is_same_node(Some(&button)),
+            "new application focus still moves browser focus"
+        );
+
+        let other = document.create_element("button").unwrap();
+        other.set_attribute("aria-label", "Pending").unwrap();
+        adapter.state.borrow().root.append_child(&other).unwrap();
+        let other = other.dyn_into::<HtmlElement>().unwrap();
+        other.focus().unwrap();
+        focus(&mut adapter, NodeId(1), "Stale");
+        assert!(
+            active().is_same_node(Some(&other)),
+            "an update before the application sees the user's move keeps it"
+        );
+        other.remove();
         drop(adapter);
         canvas.remove();
     }
