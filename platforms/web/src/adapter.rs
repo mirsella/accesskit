@@ -78,23 +78,43 @@ struct Semantics {
     checked: Option<Toggled>,
 }
 
-struct Changed(bool);
+/// What an update changed in the retained tree.
+#[derive(Default)]
+struct Changes {
+    /// Semantics or structure changed, so the mirrored DOM must be synced.
+    dom: bool,
+    /// Only bounds or transforms changed, which the geometry pass alone applies.
+    geometry: bool,
+}
 
-impl TreeChangeHandler for Changed {
+impl TreeChangeHandler for Changes {
     fn node_added(&mut self, _node: &Node) {
-        self.0 = true;
+        self.dom = true;
     }
 
-    fn node_updated(&mut self, _old_node: &Node, _new_node: &Node) {
-        self.0 = true;
+    fn node_updated(&mut self, old_node: &Node, new_node: &Node) {
+        if self.dom {
+            return;
+        }
+        // Animated controls move every frame without changing what the DOM mirrors.
+        let (mut old, mut new) = (old_node.data().clone(), new_node.data().clone());
+        for node in [&mut old, &mut new] {
+            node.clear_bounds();
+            node.clear_transform();
+        }
+        if old == new {
+            self.geometry = true;
+        } else {
+            self.dom = true;
+        }
     }
 
     fn focus_moved(&mut self, _old_node: Option<&Node>, _new_node: Option<&Node>) {
-        self.0 = true;
+        self.dom = true;
     }
 
     fn node_removed(&mut self, _node: &Node) {
-        self.0 = true;
+        self.dom = true;
     }
 }
 
@@ -153,30 +173,30 @@ impl Adapter {
 
     pub fn update_if_active(&mut self, updater: impl FnOnce() -> TreeUpdate) {
         let update = updater();
-        let changed = {
+        let changes = {
             let mut state = self.state.borrow_mut();
-            let changed = if let Some(tree) = &mut state.tree {
-                let mut changed = Changed(false);
-                tree.update_and_process_changes(update, &mut changed);
-                changed.0
+            let mut changes = Changes::default();
+            if let Some(tree) = &mut state.tree {
+                tree.update_and_process_changes(update, &mut changes);
             } else {
                 state.tree = Some(Tree::new(update, true));
-                true
-            };
-            core::mem::take(&mut state.edited) | changed
+                changes.dom = true;
+            }
+            changes.dom |= core::mem::take(&mut state.edited);
+            changes
         };
         // An unchanged tree leaves the mirrored DOM valid; walking it would
         // reapply every node's semantics on each update.
-        if !changed {
-            return;
+        if changes.dom {
+            if let Err(error) = sync_dom(&self.state) {
+                web_sys::console::error_1(&error);
+                return;
+            }
         }
-
-        if let Err(error) = sync_dom(&self.state) {
-            web_sys::console::error_1(&error);
-            return;
+        if changes.dom || changes.geometry {
+            schedule_geometry(&self.state);
+            sync_focus(&self.state);
         }
-        schedule_geometry(&self.state);
-        sync_focus(&self.state);
     }
 }
 
