@@ -615,7 +615,11 @@ fn handle_event(state: &Rc<RefCell<State>>, event: Event) {
             } else {
                 Action::Blur
             };
-            dispatch_action(state, id, action, None);
+            if dispatch_action(state, id, action, None) && action == Action::Focus {
+                // The application now knows about this move, so its update
+                // confirming it is not new focus that may pull the user back.
+                state.borrow_mut().synced_focus = Some(u128::from(id));
+            }
         }
         "click" => {
             dispatch_action(state, id, Action::Click, None);
@@ -1522,6 +1526,15 @@ mod browser_tests {
             "an update before the application sees the user's move keeps it"
         );
         other.remove();
+
+        focus(&mut adapter, NodeId(0), "Changed");
+        button.dyn_ref::<HtmlElement>().unwrap().focus().unwrap();
+        canvas.focus().unwrap();
+        focus(&mut adapter, NodeId(1), "Changed");
+        assert!(
+            active().is_same_node(Some(&canvas)),
+            "the application confirming an earlier user move must not undo a later one"
+        );
         drop(adapter);
         canvas.remove();
     }
